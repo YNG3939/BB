@@ -16,6 +16,7 @@ on:
 # explicitly to the supported Node.js 24 compatibility mode and avoid warnings.
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  PAGES_ARTIFACT_NAME: github-pages-${{ github.run_id }}-${{ github.run_attempt }}
 
 permissions:
   contents: read
@@ -42,6 +43,33 @@ jobs:
       - name: Google Sheetsからお知らせを同期
         id: sync
         run: python sync_sheet.py
+      - name: 標準Pages公開との競合を回避
+        if: github.event_name == 'push' && steps.sync.outputs.skipped != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            for (let attempt = 1; attempt <= 36; attempt++) {
+              const { data } = await github.rest.actions.listWorkflowRunsForRepo({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                per_page: 100,
+              });
+              const legacy = data.workflow_runs.filter(run =>
+                run.head_sha === context.sha &&
+                run.id !== context.runId &&
+                run.name === 'pages build and deployment');
+              if (legacy.length && legacy.every(run => run.status === 'completed')) {
+                core.info('Standard branch Pages deployment finished; publishing the generated board last.');
+                return;
+              }
+              if (!legacy.length && attempt >= 6) {
+                core.info('No standard branch deployment found; proceeding with Actions publishing.');
+                return;
+              }
+              core.info(`Waiting for standard Pages deployment (${attempt}/36).`);
+              await new Promise(resolve => setTimeout(resolve, 10000));
+            }
+            throw new Error('Standard Pages deployment did not finish within 6 minutes.');
       - name: GitHub Pagesを準備
         if: steps.sync.outputs.skipped != 'true'
         uses: actions/configure-pages@v5
@@ -49,6 +77,7 @@ jobs:
         if: steps.sync.outputs.skipped != 'true'
         uses: actions/upload-pages-artifact@v4
         with:
+          name: ${{ env.PAGES_ARTIFACT_NAME }}
           path: site
       - name: アーティファクトが見えるまで待つ
         if: steps.sync.outputs.skipped != 'true'
@@ -62,8 +91,8 @@ jobs:
                 repo: context.repo.repo,
                 run_id: context.runId,
               });
-              if (data.artifacts.some((artifact) => artifact.name === 'github-pages')) {
-                core.info(`Found github-pages artifact (attempt ${attempt}/${maxAttempts}).`);
+              if (data.artifacts.some((artifact) => artifact.name === process.env.PAGES_ARTIFACT_NAME)) {
+                core.info(`Found current-attempt Pages artifact (attempt ${attempt}/${maxAttempts}).`);
                 return;
               }
               core.info(`github-pages artifact not visible yet (attempt ${attempt}/${maxAttempts}); waiting 10s...`);
@@ -74,7 +103,11 @@ jobs:
         if: steps.sync.outputs.skipped != 'true'
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
       - name: 公開（再試行）
         if: failure() && steps.sync.outputs.skipped != 'true'
         id: deployment_retry
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
